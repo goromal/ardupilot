@@ -8,6 +8,8 @@
 #include <AC_CustomControl/AC_CustomControl_OuterLoop.h>
 #include <AC_CustomControl/AP_INDI_RpmSource.h>
 #include <AP_Motors/AP_MotorsMatrix.h>
+#include <AP_Motors/AP_MotorsMatrix_INDI.h>
+#include <AC_CustomControl/AC_INDI_Rotor.h>
 #include <AP_ESC_Telem/AP_ESC_Telem.h>
 
 const AP_HAL::HAL& hal = AP_HAL::get_HAL();
@@ -302,23 +304,32 @@ static const float RF_X[4] = { -0.5f, +0.5f, +0.5f, -0.5f };
 static const float PF_X[4] = { +0.5f, -0.5f, +0.5f, -0.5f };
 static const float YF_X[4] = { +0.5f, +0.5f, -0.5f, -0.5f };
 
+// AP_MotorsMatrix is a singleton, so every test shares one INDI mixer.
+class QuadXMatrix : public AP_MotorsMatrix_INDI {
+public:
+    void setup() {
+        // Seed quad-X geometry without init()/SRV-channel hardware setup.
+        for (uint8_t i = 0; i < 4; i++) {
+            motor_enabled[i] = true;
+            _roll_factor[i] = RF_X[i] * sqrtf(2);
+            _pitch_factor[i] = PF_X[i] * sqrtf(2);
+            _yaw_factor[i] = YF_X[i] * 2;
+        }
+        normalise_rpy_factors();
+    }
+    void mix() { output_armed_stabilizing(); }
+};
+
+static QuadXMatrix &quad_x_matrix()
+{
+    static QuadXMatrix mixer;
+    mixer.setup();
+    return mixer;
+}
+
 TEST(AC_CustomControl_INDI, ReconstructionUsesActualQuadXFactors)
 {
-    class Matrix : public AP_MotorsMatrix {
-    public:
-        void setup() {
-            // Seed quad-X geometry without init()/SRV-channel hardware setup.
-            for (uint8_t i = 0; i < 4; i++) {
-                motor_enabled[i] = true;
-                _roll_factor[i] = RF_X[i] * sqrtf(2);
-                _pitch_factor[i] = PF_X[i] * sqrtf(2);
-                _yaw_factor[i] = YF_X[i] * 2;
-            }
-            normalise_rpy_factors();
-        }
-    };
-    static Matrix mixer;
-    mixer.setup();
+    QuadXMatrix &mixer = quad_x_matrix();
     for (uint8_t i = 0; i < 4; i++) {
         EXPECT_NEAR(mixer.get_roll_factor(i), RF_X[i], 1e-6);
         EXPECT_NEAR(mixer.get_pitch_factor(i), PF_X[i], 1e-6);
@@ -684,6 +695,227 @@ TEST(INDIOuterLoop, AttitudeFromThrustDirMatchesOracle)
         EXPECT_NEAR(q.q2, c.q[1], 1e-4f);
         EXPECT_NEAR(q.q3, c.q[2], 1e-4f);
         EXPECT_NEAR(q.q4, c.q[3], 1e-4f);
+    }
+}
+
+// ---- rotor-space allocation, saturation and speed loop -------------
+
+static AC_INDI_RotorAllocator quad_x_allocator()
+{
+    AC_INDI_RotorAllocator alloc;
+    alloc.set_factors(RF_X, PF_X, YF_X);
+    return alloc;
+}
+
+static float mean4(const float t[4])
+{
+    return 0.25f * (t[0] + t[1] + t[2] + t[3]);
+}
+
+TEST(AC_INDI_RotorAllocator, IncrementAroundMeasuredStateRecoversAxes)
+{
+    const AC_INDI_RotorAllocator alloc = quad_x_allocator();
+    // Measured state already carries a roll differential.
+    const float t_state[4] = { 0.35f, 0.45f, 0.45f, 0.35f };
+    const Vector3f du(0.05f, -0.03f, 0.02f);
+    float t_cmd[4];
+    const auto sat = alloc.allocate(t_state, du, 0.40f, t_cmd);
+    EXPECT_EQ(sat, AC_INDI_RotorAllocator::Saturation::NONE);
+    float delta[4];
+    for (uint8_t i = 0; i < 4; i++) {
+        delta[i] = t_cmd[i] - t_state[i];
+    }
+    const Vector3f got = alloc.project(delta);
+    EXPECT_NEAR(got.x, du.x, 1e-6f);
+    EXPECT_NEAR(got.y, du.y, 1e-6f);
+    EXPECT_NEAR(got.z, du.z, 1e-6f);
+    // Collective is absolute (stock throttle), not incremental.
+    EXPECT_NEAR(mean4(t_cmd), 0.40f, 1e-6f);
+}
+
+TEST(AC_INDI_RotorAllocator, CollectiveIsAbsoluteNotIncremental)
+{
+    const AC_INDI_RotorAllocator alloc = quad_x_allocator();
+    const float t_state[4] = { 0.30f, 0.30f, 0.30f, 0.30f };
+    float t_cmd[4];
+    alloc.allocate(t_state, Vector3f(), 0.55f, t_cmd);
+    for (uint8_t i = 0; i < 4; i++) {
+        EXPECT_NEAR(t_cmd[i], 0.55f, 1e-6f);
+    }
+}
+
+TEST(AC_INDI_RotorAllocator, ShedsYawFirst)
+{
+    const AC_INDI_RotorAllocator alloc = quad_x_allocator();
+    const float t_state[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+    // Roll fits on its own; adding a large yaw pushes motors past 1.
+    const Vector3f du(0.4f, 0.0f, 0.8f);
+    float t_cmd[4];
+    const auto sat = alloc.allocate(t_state, du, 0.5f, t_cmd);
+    EXPECT_EQ(sat, AC_INDI_RotorAllocator::Saturation::YAW_SHED);
+    float delta[4];
+    for (uint8_t i = 0; i < 4; i++) {
+        EXPECT_GE(t_cmd[i], 0.0f);
+        EXPECT_LE(t_cmd[i], 1.0f);
+        delta[i] = t_cmd[i] - t_state[i];
+    }
+    const Vector3f got = alloc.project(delta);
+    EXPECT_NEAR(got.x, 0.4f, 1e-6f);
+    EXPECT_NEAR(got.z, 0.0f, 1e-6f);
+}
+
+TEST(AC_INDI_RotorAllocator, ShiftsCollectiveToKeepTilt)
+{
+    const AC_INDI_RotorAllocator alloc = quad_x_allocator();
+    const float t_state[4] = { 0.8f, 0.8f, 0.8f, 0.8f };
+    const Vector3f du(0.6f, 0.0f, 0.0f);   // spread 0.6, top motors at 1.1
+    float t_cmd[4];
+    const auto sat = alloc.allocate(t_state, du, 0.8f, t_cmd);
+    EXPECT_EQ(sat, AC_INDI_RotorAllocator::Saturation::COLLECTIVE_SHIFT);
+    float lo = 1, hi = 0;
+    for (uint8_t i = 0; i < 4; i++) {
+        lo = MIN(lo, t_cmd[i]);
+        hi = MAX(hi, t_cmd[i]);
+    }
+    EXPECT_NEAR(hi, 1.0f, 1e-6f);
+    EXPECT_NEAR(hi - lo, 0.6f, 1e-6f);   // full tilt increment kept
+    EXPECT_LT(mean4(t_cmd), 0.8f);        // thrust given up instead
+}
+
+TEST(AC_INDI_RotorAllocator, ScalesTiltWhenSpreadExceedsRange)
+{
+    const AC_INDI_RotorAllocator alloc = quad_x_allocator();
+    const float t_state[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+    const Vector3f du(1.5f, 1.0f, 0.3f);
+    float t_cmd[4];
+    const auto sat = alloc.allocate(t_state, du, 0.5f, t_cmd);
+    EXPECT_EQ(sat, AC_INDI_RotorAllocator::Saturation::TILT_SCALED);
+    float lo = 1, hi = 0, delta[4];
+    for (uint8_t i = 0; i < 4; i++) {
+        EXPECT_GE(t_cmd[i], -1e-6f);
+        EXPECT_LE(t_cmd[i], 1.0f + 1e-6f);
+        lo = MIN(lo, t_cmd[i]);
+        hi = MAX(hi, t_cmd[i]);
+        delta[i] = t_cmd[i] - t_state[i];
+    }
+    EXPECT_NEAR(hi - lo, 1.0f, 1e-3f);   // uses the full range
+    const Vector3f got = alloc.project(delta);
+    // Direction of the tilt increment preserved, yaw shed.
+    EXPECT_NEAR(got.y / got.x, 1.0f / 1.5f, 1e-3f);
+    EXPECT_NEAR(got.z, 0.0f, 1e-6f);
+}
+
+TEST(AC_INDI_RotorAllocator, ClipsWhenStateAloneDoesNotFit)
+{
+    const AC_INDI_RotorAllocator alloc = quad_x_allocator();
+    const float t_state[4] = { -0.2f, 1.2f, 0.5f, 0.5f };   // filter overshoot
+    float t_cmd[4];
+    const auto sat = alloc.allocate(t_state, Vector3f(0.1f, 0, 0), 0.5f, t_cmd);
+    EXPECT_EQ(sat, AC_INDI_RotorAllocator::Saturation::CLIPPED);
+    for (uint8_t i = 0; i < 4; i++) {
+        EXPECT_GE(t_cmd[i], 0.0f);
+        EXPECT_LE(t_cmd[i], 1.0f);
+    }
+}
+
+// First-order rotor with a thrust-linear ESC, as in the JSON simulator:
+// Omega_dot = (sqrt(a)*Omega_max - Omega)/tau.
+static float rotor_step(float omega, float a, float dt)
+{
+    const float omega_max = 900.0f, tau = 0.03f;
+    const float target = sqrtf(constrain_float(a, 0.0f, 1.0f)) * omega_max;
+    return omega + (target - omega) * dt / tau;
+}
+
+static float time_to_63pct(float kp, float ki, float ff_a)
+{
+    AC_INDI_RotorSpeedLoop loop;
+    loop.configure(kp, ki, ff_a, 0.0f, 0.0f, 900.0f);
+    const float dt = 0.0025f, w0 = 450.0f, w1 = 600.0f;
+    float omega = w0;
+    for (uint16_t k = 0; k < 800; k++) {
+        omega = rotor_step(omega, loop.step(0, dt, w1, omega), dt);
+        if (omega >= w0 + 0.632f * (w1 - w0)) {
+            return k * dt;
+        }
+    }
+    return 1e9f;
+}
+
+TEST(AC_INDI_RotorSpeedLoop, FeedForwardOnlyReproducesThrustCommand)
+{
+    AC_INDI_RotorSpeedLoop loop;
+    loop.configure(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 900.0f);
+    const float t_cmd = 0.36f;
+    const float omega_des = sqrtf(t_cmd) * 900.0f;
+    EXPECT_NEAR(loop.step(0, 0.0025f, omega_des, 300.0f), t_cmd, 1e-6f);
+}
+
+TEST(AC_INDI_RotorSpeedLoop, ProportionalGainShortensRotorResponse)
+{
+    const float t_ff = time_to_63pct(0.0f, 0.0f, 1.0f);
+    const float t_p = time_to_63pct(4.0f, 0.0f, 1.0f);
+    EXPECT_NEAR(t_ff, 0.03f, 0.005f);   // the bare motor time constant
+    EXPECT_LT(t_p, 0.5f * t_ff);
+}
+
+TEST(AC_INDI_RotorSpeedLoop, IntegralRemovesFeedForwardError)
+{
+    AC_INDI_RotorSpeedLoop loop;
+    loop.configure(1.0f, 20.0f, 0.8f, 0.0f, 0.0f, 900.0f);   // FF 20 % low
+    const float dt = 0.0025f, w_des = 550.0f;
+    float omega = 450.0f;
+    for (uint16_t k = 0; k < 2000; k++) {
+        omega = rotor_step(omega, loop.step(0, dt, w_des, omega), dt);
+    }
+    EXPECT_NEAR(omega, w_des, 1.0f);
+}
+
+TEST(AC_INDI_RotorSpeedLoop, IntegratorFreezesWhileSaturated)
+{
+    AC_INDI_RotorSpeedLoop loop;
+    loop.configure(1.0f, 50.0f, 1.0f, 0.0f, 0.0f, 900.0f);
+    // Unreachable demand: output pinned at 1, integrator must not grow.
+    for (uint16_t k = 0; k < 400; k++) {
+        EXPECT_NEAR(loop.step(0, 0.0025f, 900.0f, 100.0f), 1.0f, 1e-6f);
+    }
+    // Demand drops below the measured speed: no wound-up integral holds it high.
+    EXPECT_LT(loop.step(0, 0.0025f, 300.0f, 450.0f), 0.2f);
+}
+
+TEST(AP_MotorsMatrix_INDI, DemandReplacesStockMixForOneOutput)
+{
+    QuadXMatrix &mixer = quad_x_matrix();
+    const float demand[4] = { 0.30f, 0.45f, 0.50f, 0.65f };
+    mixer.set_actuator_demand(demand, 4);
+    mixer.mix();
+    for (uint8_t i = 0; i < 4; i++) {
+        EXPECT_NEAR(mixer.thr_lin.thrust_to_actuator(mixer.get_thrust_rpyt_out(i)),
+                    demand[i], 1e-5f);
+    }
+    // Consumed: the next output is the stock mix again.
+    mixer.mix();
+    float stock[4];
+    for (uint8_t i = 0; i < 4; i++) {
+        stock[i] = mixer.get_thrust_rpyt_out(i);
+    }
+    EXPECT_FALSE(is_equal(mixer.thr_lin.thrust_to_actuator(stock[3]), demand[3]));
+}
+
+TEST(AP_MotorsMatrix_INDI, StaleDemandIgnored)
+{
+    QuadXMatrix &mixer = quad_x_matrix();
+    mixer.mix();
+    float stock[4];
+    for (uint8_t i = 0; i < 4; i++) {
+        stock[i] = mixer.get_thrust_rpyt_out(i);
+    }
+    const float demand[4] = { 0.9f, 0.9f, 0.9f, 0.9f };
+    mixer.set_actuator_demand(demand, 4);
+    hal.scheduler->delay(10);   // older than the 5 ms demand timeout
+    mixer.mix();
+    for (uint8_t i = 0; i < 4; i++) {
+        EXPECT_NEAR(mixer.get_thrust_rpyt_out(i), stock[i], 1e-6f);
     }
 }
 

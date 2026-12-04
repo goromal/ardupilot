@@ -12,6 +12,7 @@
 #include "AC_CustomControl_Backend.h"
 #include "AC_CustomControl_OuterLoop.h"
 #include "AP_INDI_RpmSource.h"
+#include "AC_INDI_Rotor.h"
 
 // INDI rate loop: filtered angular-accel estimate + phase-matched
 // actuator-state estimate + diagonal-G1 inversion, producing the INDI torque
@@ -178,9 +179,10 @@ protected:
     // falling back to current stock PID when RPM telemetry is unhealthy/stale.
     // Param CC3_USE_RPM.
     AP_Int8 _use_rpm;
-    // Omega_max^2 = 900^2 (rad/s)^2; matches the indi_harness params.Omega_max
-    // normalization used by measured_actuator_torque()'s omega2_norm input.
-    float   _omega2_max = 810000.0f;
+    // Omega_max [rad/s]: rotor speed at full actuator output, the
+    // normalization for omega2_norm = Omega^2/Omega_max^2. Default 900 matches
+    // indi_harness params.Omega_max. Param CC3_OMG_MAX.
+    AP_Float _omega_max;
     AP_INDI_RpmSource_Sim _rpm_shim;  // built shim: quant/dropout/latency + fallback
     AP_INDI_RpmSource_ESC _rpm_source;
     Vector3f _last_output;            // previous custom command, NOT current stock PID
@@ -201,6 +203,26 @@ protected:
     LowPassFilter2pFloat _f_omega[4];    // per-motor Omega LPF (filter-then-diff)
     float _prev_omega_f[4] {};
     bool  _have_prev_omega = false;
+
+    // --- Rotor-space allocation and per-motor speed loop ---
+    // 0 = torque-space output through the stock mixer. 1 = allocate the INDI
+    // increment per rotor around the phase-matched measured rotor state and
+    // drive each motor through the speed loop (AP_MotorsMatrix_INDI hook).
+    // Falls back to the torque-space path when RPM is unhealthy. CC3_ROTOR_EN.
+    AP_Int8  _rotor_en;
+    AP_Float _rpm_kp;                 // CC3_RPM_KP: speed-loop P gain (actuator per Omega/Omega_max)
+    AP_Float _rpm_ki;                 // CC3_RPM_KI: speed-loop I gain
+    AP_Float _trpm_a;                 // CC3_TRPM_A: FF actuator = A*x^2 + B*x + C, x = Omega/Omega_max
+    AP_Float _trpm_b;                 // CC3_TRPM_B
+    AP_Float _trpm_c;                 // CC3_TRPM_C
+    AC_INDI_RotorAllocator _allocator;
+    AC_INDI_RotorSpeedLoop _speed_loop;
+    // Actuator-state alignment: the gyro reaches the rate loop through the INS
+    // gyro filter and then the CC3_OMG_FILT pre-filter, so the measured rotor
+    // thrust passes through the same two filters (phase matching).
+    LowPassFilter2pFloat _f_t_ins[4];
+    LowPassFilter2pFloat _f_t_omg[4];
+    bool _rotor_active = false;       // rotor demand was issued this tick
 
     // The INDI rate loop and a one-shot configure guard (params are only valid
     // after load_object_from_eeprom, which runs after construction).

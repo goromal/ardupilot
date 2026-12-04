@@ -44,6 +44,9 @@ public:
     // zero index controller type param, only use it to access _backend or _backend_var_info array
     uint8_t get_type() { return _controller_type > 0 ? (_controller_type - 1) : 0; };
 
+    // true when CC_TYPE selects the INDI backend (read at boot to pick the mixer)
+    bool is_indi_selected() const { return _controller_type == CustomControlType::CONT_INDI; }
+
     // User settable parameters
     static const struct AP_Param::GroupInfo var_info[];
     static const struct AP_Param::GroupInfo *_backend_var_info[CUSTOMCONTROL_MAX_TYPES];
