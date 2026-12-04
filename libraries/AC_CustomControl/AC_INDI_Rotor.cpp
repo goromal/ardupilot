@@ -87,10 +87,25 @@ AC_INDI_RotorAllocator::Saturation AC_INDI_RotorAllocator::allocate(
         return Saturation::NONE;
     }
 
-    // (1) Shed the yaw increment: keep tilt and thrust.
+    // (1) Shed only as much of the yaw increment as needed: keep tilt and
+    // thrust, give yaw the remaining headroom. Dropping all of it would stall
+    // yaw entirely, since the next increment starts from the unchanged yaw
+    // state. The feasible yaw fractions form an interval containing 0
+    // whenever the tilt-only command fits, so bisection finds the largest.
     const Vector3f du_tilt(du.x, du.y, 0.0f);
     compose(base, du_tilt, t_cmd);
     if (fits(t_cmd)) {
+        float k_lo = 0.0f, k_hi = 1.0f;
+        for (uint8_t iter = 0; iter < 16; iter++) {
+            const float k = 0.5f * (k_lo + k_hi);
+            compose(base, Vector3f(du.x, du.y, du.z * k), t_cmd);
+            if (fits(t_cmd)) {
+                k_lo = k;
+            } else {
+                k_hi = k;
+            }
+        }
+        compose(base, Vector3f(du.x, du.y, du.z * k_lo), t_cmd);
         return Saturation::YAW_SHED;
     }
 

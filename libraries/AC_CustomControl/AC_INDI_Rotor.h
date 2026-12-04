@@ -30,8 +30,8 @@ public:
     // Saturation handling applied, in priority order. Reported per tick.
     enum class Saturation : uint8_t {
         NONE = 0,             // command fits [0,1] as requested
-        YAW_SHED = 1,         // yaw increment dropped
-        COLLECTIVE_SHIFT = 2, // yaw dropped and collective shifted to fit
+        YAW_SHED = 1,         // yaw increment reduced to the remaining headroom
+        COLLECTIVE_SHIFT = 2, // tilt alone does not fit: yaw dropped, collective shifted
         TILT_SCALED = 3,      // roll/pitch increments scaled down, collective shifted
         CLIPPED = 4,          // state spread alone exceeds [0,1]; per-motor clip
     };

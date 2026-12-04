@@ -744,7 +744,7 @@ TEST(AC_INDI_RotorAllocator, CollectiveIsAbsoluteNotIncremental)
     }
 }
 
-TEST(AC_INDI_RotorAllocator, ShedsYawFirst)
+TEST(AC_INDI_RotorAllocator, ShedsOnlyTheYawThatDoesNotFit)
 {
     const AC_INDI_RotorAllocator alloc = quad_x_allocator();
     const float t_state[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
@@ -753,15 +753,18 @@ TEST(AC_INDI_RotorAllocator, ShedsYawFirst)
     float t_cmd[4];
     const auto sat = alloc.allocate(t_state, du, 0.5f, t_cmd);
     EXPECT_EQ(sat, AC_INDI_RotorAllocator::Saturation::YAW_SHED);
-    float delta[4];
+    float delta[4], hi = 0;
     for (uint8_t i = 0; i < 4; i++) {
         EXPECT_GE(t_cmd[i], 0.0f);
         EXPECT_LE(t_cmd[i], 1.0f);
+        hi = MAX(hi, t_cmd[i]);
         delta[i] = t_cmd[i] - t_state[i];
     }
     const Vector3f got = alloc.project(delta);
-    EXPECT_NEAR(got.x, 0.4f, 1e-6f);
-    EXPECT_NEAR(got.z, 0.0f, 1e-6f);
+    EXPECT_NEAR(got.x, 0.4f, 1e-6f);   // tilt kept in full
+    // Motor 1 (roll +0.5, yaw +0.5) reaches 1 at yaw 0.6: 0.5 + 0.2 + 0.5*0.6.
+    EXPECT_NEAR(got.z, 0.6f, 1e-4f);
+    EXPECT_NEAR(hi, 1.0f, 1e-4f);
 }
 
 TEST(AC_INDI_RotorAllocator, ShiftsCollectiveToKeepTilt)
