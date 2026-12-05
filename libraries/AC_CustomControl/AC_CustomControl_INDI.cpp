@@ -6,6 +6,8 @@
 #include <AP_Motors/AP_MotorsMulticopter.h>
 #include <AP_Logger/AP_Logger.h>
 #include <AP_ESC_Telem/AP_ESC_Telem.h>
+#include <AP_InertialSensor/AP_InertialSensor.h>
+#include <AP_Motors/AP_MotorsMatrix_INDI.h>
 #include <AP_DDS/AP_DDS_config.h>
 #if AP_DDS_ENABLED
 #include <AP_DDS/AP_DDS_Client.h>
@@ -152,6 +154,53 @@ const AP_Param::GroupInfo AC_CustomControl_INDI::var_info[] = {
     // @Description: SITL bidi-DShot shim latency, in control-loop ticks.
     // @User: Advanced
     AP_GROUPINFO("SIM_LAT", 21, AC_CustomControl_INDI, _sim_lat, 0),
+
+    // @Param: OMG_MAX
+    // @DisplayName: INDI rotor speed at full actuator output
+    // @Description: Rotor speed at actuator output 1, used to normalize measured rotor speed into per-motor thrust t = (Omega/OMG_MAX)^2 and by the speed loop.
+    // @Units: rad/s
+    // @Range: 100 5000
+    // @User: Advanced
+    AP_GROUPINFO("OMG_MAX", 22, AC_CustomControl_INDI, _omega_max, 900.0f),
+
+    // @Param: ROTOR_EN
+    // @DisplayName: INDI rotor-space allocation enable
+    // @Description: 0 = torque-space INDI output through the stock mixer. 1 = allocate the INDI increment per rotor around the phase-matched measured rotor state and drive each motor through the per-motor speed loop. Needs RPM telemetry; falls back to the torque-space path when RPM is unhealthy or older than 20 ms. Takes effect only when the vehicle booted with CC_TYPE set to INDI on a quad frame.
+    // @Values: 0:TorqueSpace,1:RotorSpace
+    // @User: Advanced
+    AP_GROUPINFO("ROTOR_EN", 23, AC_CustomControl_INDI, _rotor_en, 0),
+
+    // @Param: RPM_KP
+    // @DisplayName: INDI rotor speed loop P gain
+    // @Description: Per-motor speed-loop proportional gain, actuator output per unit normalized speed error (Omega_des - Omega_meas)/OMG_MAX. 0 with RPM_KI 0 leaves pure feed-forward.
+    // @Range: 0 20
+    // @User: Advanced
+    AP_GROUPINFO("RPM_KP", 24, AC_CustomControl_INDI, _rpm_kp, 0.0f),
+
+    // @Param: RPM_KI
+    // @DisplayName: INDI rotor speed loop I gain
+    // @Description: Per-motor speed-loop integral gain on the normalized speed error (1/s). Frozen while the output saturates.
+    // @Range: 0 200
+    // @User: Advanced
+    AP_GROUPINFO("RPM_KI", 25, AC_CustomControl_INDI, _rpm_ki, 0.0f),
+
+    // @Param: TRPM_A
+    // @DisplayName: INDI speed-to-actuator feed-forward quadratic term
+    // @Description: Static feed-forward actuator = A*x^2 + B*x + C with x = Omega/OMG_MAX. A thrust-linear ESC (the JSON simulator) is A=1, B=0, C=0; identify per airframe on the bench.
+    // @User: Advanced
+    AP_GROUPINFO("TRPM_A", 26, AC_CustomControl_INDI, _trpm_a, 1.0f),
+
+    // @Param: TRPM_B
+    // @DisplayName: INDI speed-to-actuator feed-forward linear term
+    // @Description: See TRPM_A.
+    // @User: Advanced
+    AP_GROUPINFO("TRPM_B", 27, AC_CustomControl_INDI, _trpm_b, 0.0f),
+
+    // @Param: TRPM_C
+    // @DisplayName: INDI speed-to-actuator feed-forward offset
+    // @Description: See TRPM_A.
+    // @User: Advanced
+    AP_GROUPINFO("TRPM_C", 28, AC_CustomControl_INDI, _trpm_c, 0.0f),
 
     AP_GROUPEND
 };
@@ -437,6 +486,23 @@ Vector3f AC_CustomControl_INDI::update(void)
         for (uint8_t i = 0; i < 4; i++) {
             _f_omega[i].set_cutoff_frequency(1.0f / _dt, _omg_filt);
         }
+
+        // Rotor-space allocation: the stock mixer's own factor vectors, and
+        // the actuator-state filters matching the gyro's path to the rate
+        // loop (INS gyro filter, then the CC3_OMG_FILT pre-filter).
+        const AP_MotorsMatrix_INDI *matrix = AP_MotorsMatrix_INDI::get_indi_singleton();
+        float roll_f[4] {}, pitch_f[4] {}, yaw_f[4] {};
+        for (uint8_t i = 0; i < 4; i++) {
+            if (matrix != nullptr) {
+                roll_f[i] = _motors->get_roll_factor(i);
+                pitch_f[i] = _motors->get_pitch_factor(i);
+                yaw_f[i] = matrix->get_yaw_factor(i);
+            }
+            _f_t_ins[i].set_cutoff_frequency(1.0f / _dt, AP::ins().get_gyro_filter_hz());
+            _f_t_omg[i].set_cutoff_frequency(1.0f / _dt, _omg_filt);
+        }
+        _allocator.set_factors(roll_f, pitch_f, yaw_f);
+        _speed_loop.configure(_rpm_kp, _rpm_ki, _trpm_a, _trpm_b, _trpm_c, _omega_max);
     }
 
     // Outer loop -> desired body rate via the  tilt-prioritized reference.
@@ -574,8 +640,10 @@ Vector3f AC_CustomControl_INDI::update(void)
     _rpm_fallback = false;
     float omega_log[4] {};   // INDC: measured rotor speed, per motor (0 on non-RPM/fallback path)
     float odot_log[4] {};    // INDC: measured rotor angular accel, per motor (ditto)
-    if (_use_rpm) {
-        float o2n[4];
+    float o2n[4] {};         // measured normalized rotor thrust Omega^2/Omega_max^2
+    bool rpm_healthy = false;
+    if (_use_rpm || _rotor_en) {
+        const float omega2_max = sq(MAX(_omega_max.get(), 1.0f));
         bool healthy = true;
         for (uint8_t i = 0; i < 4; i++) {
             float omega_esc = 0.0f;
@@ -587,7 +655,7 @@ Vector3f AC_CustomControl_INDI::update(void)
             if (!ok) {
                 healthy = false;
             }
-            o2n[i] = constrain_float((omega * omega) / _omega2_max, 0.0f, 1.0f);
+            o2n[i] = constrain_float((omega * omega) / omega2_max, 0.0f, 1.0f);
 
             // Omega_dot_meas, filter-then-diff, computed in this SAME
             // single get() pass (a second shim.get() loop would double-advance
@@ -598,7 +666,8 @@ Vector3f AC_CustomControl_INDI::update(void)
             _prev_omega_f[i] = of;
         }
         _have_prev_omega = healthy;
-        if (healthy) {
+        rpm_healthy = healthy;
+        if (healthy && _use_rpm) {
             // Gather the stock mixer's own per-motor factors so the recovered
             // actuator state lands in the SAME normalized space as get_roll/
             // pitch/yaw. yaw has no accessor; use the normalized quad-X pattern.
@@ -612,14 +681,61 @@ Vector3f AC_CustomControl_INDI::update(void)
             measured_actuator_torque(o2n, roll_f, pitch_f, yaw_f, u_meas);
             u_meas.z += g2_yaw_correction(odot_log, _g2_yaw);
             u_act = u_meas;
-        } else {
+        } else if (!healthy) {
             _rpm_fallback = true;   // keep current stock PID u_act
         }
     }
+
+    // Rotor-space allocation (CC3_ROTOR_EN=1). The measured rotor thrust goes
+    // through the INS-matched filter here; the rate loop's own CC3_OMG_FILT
+    // filter on u_act then completes the same chain the gyro sees, so its
+    // u_filt is the projection of the per-motor state t_state below.
+    AP_MotorsMatrix_INDI *rotor_motors = AP_MotorsMatrix_INDI::get_indi_singleton();
+    const bool rotor_mode = _rotor_en && rpm_healthy && rotor_motors != nullptr &&
+        _motors->get_spool_state() == AP_Motors::SpoolState::THROTTLE_UNLIMITED;
+    float t_state[4] {};
+    if (_rotor_en) {
+        float t_ins[4];
+        for (uint8_t i = 0; i < 4; i++) {
+            t_ins[i] = _f_t_ins[i].apply(o2n[i]);
+            t_state[i] = _f_t_omg[i].apply(t_ins[i]);
+        }
+        if (rotor_mode) {
+            u_act = _allocator.project(t_ins);
+        }
+    }
+
     Vector3f domega_pred, domega_filt, u_filt;
     bool sat;
-    const Vector3f u_cmd = _rate_loop.step(_dt, gyro, u_act, w_des, dw_ff, 1.0f,
-                                           domega_pred, domega_filt, u_filt, sat);
+    Vector3f u_cmd = _rate_loop.step(_dt, gyro, u_act, w_des, dw_ff, 1.0f,
+                                     domega_pred, domega_filt, u_filt, sat);
+
+    float t_cmd_log[4] {};   // INDR: per-motor thrust command (0 when not in rotor mode)
+    float act_log[4] {};     // INDR: per-motor actuator demand (ditto)
+    AC_INDI_RotorAllocator::Saturation rotor_sat = AC_INDI_RotorAllocator::Saturation::NONE;
+    if (rotor_mode) {
+        const Vector3f g1(_g1_rp, _g1_rp, _g1_yaw);
+        Vector3f du((domega_pred.x - domega_filt.x) / g1.x,
+                    (domega_pred.y - domega_filt.y) / g1.y,
+                    (domega_pred.z - domega_filt.z) / g1.z);
+        // G2: cancel the rotor-inertia yaw reaction of the measured rotor
+        // acceleration (same sign convention as g2_yaw_correction).
+        du.z -= g2_yaw_correction(odot_log, _g2_yaw);
+        rotor_sat = _allocator.allocate(t_state, du, _motors->get_throttle(), t_cmd_log);
+        const float omega_max = MAX(_omega_max.get(), 1.0f);
+        for (uint8_t i = 0; i < 4; i++) {
+            const float omega_des = sqrtf(MAX(t_cmd_log[i], 0.0f)) * omega_max;
+            act_log[i] = _speed_loop.step(i, _dt, omega_des, omega_log[i]);
+        }
+        rotor_motors->set_actuator_demand(act_log, 4);
+        // The stock mixer still runs first; hand it the equivalent axis
+        // command so its limit flags and the logs stay meaningful.
+        u_cmd = _allocator.project(t_cmd_log);
+        sat = rotor_sat != AC_INDI_RotorAllocator::Saturation::NONE;
+    } else if (_rotor_active) {
+        _speed_loop.reset();
+    }
+    _rotor_active = rotor_mode;
 
 #if HAL_LOGGING_ENABLED
     // Ownership/timing diagnostic: stock PID runs BEFORE this backend on the
@@ -720,6 +836,31 @@ Vector3f AC_CustomControl_INDI::update(void)
         log_meas_p.x, log_meas_p.y, log_meas_p.z,
         log_tcmd,
         (int32_t)(!outer_active));
+
+    // Rotor-space allocation health. Per-motor normalized thrust command and
+    // the speed loop's actuator demand (zero when the rotor path is inactive),
+    // the saturation level (AC_INDI_RotorAllocator::Saturation) and whether
+    // the rotor path drove the motors this tick.
+    // @LoggerMessage: INDR
+    // @Description: INDI rotor-space allocation health
+    // @Field: TimeUS: Time since system startup
+    // @Field: T0: normalized thrust command motor 0
+    // @Field: T1: normalized thrust command motor 1
+    // @Field: T2: normalized thrust command motor 2
+    // @Field: T3: normalized thrust command motor 3
+    // @Field: A0: actuator demand motor 0
+    // @Field: A1: actuator demand motor 1
+    // @Field: A2: actuator demand motor 2
+    // @Field: A3: actuator demand motor 3
+    // @Field: SL: saturation level (0 none, 1 yaw shed, 2 collective shift, 3 tilt scaled, 4 clipped)
+    // @Field: RM: rotor mode active
+    AP::logger().Write(
+        "INDR", "TimeUS,T0,T1,T2,T3,A0,A1,A2,A3,SL,RM",
+        "QffffffffBB",
+        AP_HAL::micros64(),
+        t_cmd_log[0], t_cmd_log[1], t_cmd_log[2], t_cmd_log[3],
+        act_log[0], act_log[1], act_log[2], act_log[3],
+        (uint8_t)rotor_sat, (uint8_t)rotor_mode);
 #endif
 
     _last_output = u_cmd;
@@ -732,8 +873,12 @@ void AC_CustomControl_INDI::reset(void)
     _rate_loop_configured = false;
     for (uint8_t i = 0; i < 4; i++) {
         _f_omega[i].reset();
+        _f_t_ins[i].reset();
+        _f_t_omg[i].reset();
     }
     _have_prev_omega = false;
+    _speed_loop.reset();
+    _rotor_active = false;
     _last_output.zero();
 }
 

@@ -5,6 +5,7 @@
 #include "AP_Motors_Class.h"
 #include "AP_MotorsMulticopter.h"
 #include "AP_MotorsMatrix.h"
+#include "AP_MotorsMatrix_INDI.h"
 #if AP_MOTORS_TRI_ENABLED
 #include "AP_MotorsTri.h"
 #endif  // AP_MOTORS_TRI_ENABLED

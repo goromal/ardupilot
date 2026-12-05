@@ -373,6 +373,18 @@ void Copter::allocate_motors(void)
         case AP_Motors::MOTOR_FRAME_DECA:
         case AP_Motors::MOTOR_FRAME_SCRIPTING_MATRIX:
         default:
+#if AP_CUSTOMCONTROL_ENABLED
+#if AP_CUSTOMCONTROL_INDI_ENABLED
+            // The INDI controller's rotor-space allocation needs a per-motor
+            // output hook; the subclass is otherwise identical to the stock mixer.
+            if ((AP_Motors::motor_frame_class)g2.frame_class.get() == AP_Motors::MOTOR_FRAME_QUAD &&
+                custom_control.is_indi_selected()) {
+                motors = NEW_NOTHROW AP_MotorsMatrix_INDI(copter.scheduler.get_loop_rate_hz());
+                motors_var_info = AP_MotorsMatrix::var_info;
+                break;
+            }
+#endif
+#endif
             motors = NEW_NOTHROW AP_MotorsMatrix(copter.scheduler.get_loop_rate_hz());
             motors_var_info = AP_MotorsMatrix::var_info;
             break;
