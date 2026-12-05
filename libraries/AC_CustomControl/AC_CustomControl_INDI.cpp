@@ -840,8 +840,7 @@ Vector3f AC_CustomControl_INDI::update(void)
     // Rotor-space allocation health. Per-motor normalized thrust command and
     // the speed loop's actuator demand (zero when the rotor path is inactive),
     // the saturation level (AC_INDI_RotorAllocator::Saturation) and whether
-    // the rotor path drove the motors this tick. Read back by indi_harness
-    // read_indr_health().
+    // the rotor path drove the motors this tick.
     // @LoggerMessage: INDR
     // @Description: INDI rotor-space allocation health
     // @Field: TimeUS: Time since system startup

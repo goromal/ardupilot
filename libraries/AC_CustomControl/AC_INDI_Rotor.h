@@ -63,10 +63,10 @@ private:
 // the actuator, plus PI on the measured speed error.
 //   a = FF(Omega_des) + kp*e + ki*integral(e),  e = (Omega_des - Omega_meas)/Omega_max
 //   FF(Omega) = A*x^2 + B*x + C,  x = Omega/Omega_max
-// With kp = ki = 0 the loop is pure feed-forward; with the simulator seed
+// With kp = ki = 0 the loop is pure feed-forward; for a thrust-linear ESC
 // (A=1, B=C=0) that gives a = t_cmd exactly, i.e. rotor allocation with no
-// speed loop -- the clean A/B baseline. The integrator is frozen while the
-// output saturates in the direction of the error (anti-windup).
+// speed loop. The integrator is frozen while the output saturates in the
+// direction of the error (anti-windup).
 class AC_INDI_RotorSpeedLoop {
 public:
     static constexpr uint8_t NUM_MOTORS = AC_INDI_RotorAllocator::NUM_MOTORS;

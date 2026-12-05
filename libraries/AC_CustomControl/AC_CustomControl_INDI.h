@@ -180,8 +180,7 @@ protected:
     // Param CC3_USE_RPM.
     AP_Int8 _use_rpm;
     // Omega_max [rad/s]: rotor speed at full actuator output, the
-    // normalization for omega2_norm = Omega^2/Omega_max^2. Default 900 matches
-    // indi_harness params.Omega_max. Param CC3_OMG_MAX.
+    // normalization for omega2_norm = Omega^2/Omega_max^2. Param CC3_OMG_MAX.
     AP_Float _omega_max;
     AP_INDI_RpmSource_Sim _rpm_shim;  // built shim: quant/dropout/latency + fallback
     AP_INDI_RpmSource_ESC _rpm_source;
