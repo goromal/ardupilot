@@ -154,7 +154,7 @@ protected:
 
     // --- flatness outer-loop params ---
     // Enable the in-firmware INDI outer loop. 0 = stock guided outer loop (angular-acceleration feedback
-    // as-is); 1 = run AC_INDI_OuterLoop off a fresh DDS FlatSetpoint. Param
+    // as-is); 1 = run AC_INDI_OuterLoop off a fresh FLAT_SETPOINT. Param
     // CC3_OUTER_EN.
     AP_Int8 _outer_en;
     // Position (kp) and velocity (kv) gains, roll/pitch (XY) and z (Z).
@@ -228,7 +228,7 @@ protected:
     AC_INDI_RateLoop _rate_loop;
     bool _rate_loop_configured = false;
 
-    // flatness outer-loop + one-shot configure guard. Fed a fresh DDS flat
+    // flatness outer-loop + one-shot configure guard. Fed a fresh flat
     // reference; produces (q_ref, w_ff, dw_ff) replacing the stock target.
     AC_INDI_OuterLoop _outer;
     bool _outer_configured = false;

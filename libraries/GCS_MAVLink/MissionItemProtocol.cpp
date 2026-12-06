@@ -5,6 +5,7 @@
 #include "MissionItemProtocol.h"
 
 #include "GCS.h"
+#include <AP_Logger/AP_Logger.h>
 
 void MissionItemProtocol::init_send_requests(GCS_MAVLINK &_link,
                                              const mavlink_message_t &msg,
@@ -296,6 +297,34 @@ void MissionItemProtocol::handle_mission_item(const mavlink_message_t &msg, cons
         // beyond the end of the command list, return an error
         result = MAV_MISSION_ERROR;
     }
+
+#if HAL_LOGGING_ENABLED
+    // Every item received over MAVLink, with the result of storing it, so an
+    // upload can be reconstructed from the log (items are otherwise logged
+    // only when they execute).
+    // @LoggerMessage: MISW
+    // @Description: Mission item received over MAVLink
+    // @Field: TimeUS: Time since system startup
+    // @Field: Typ: MAV_MISSION_TYPE
+    // @Field: SS: source system
+    // @Field: Idx: item index
+    // @Field: Cmd: MAV_CMD
+    // @Field: P1: param1
+    // @Field: P2: param2
+    // @Field: P3: param3
+    // @Field: P4: param4
+    // @Field: X: x (latitude * 1e7 for global frames)
+    // @Field: Y: y (longitude * 1e7 for global frames)
+    // @Field: Z: z
+    // @Field: Fr: MAV_FRAME
+    // @Field: Res: MAV_MISSION_RESULT
+    AP::logger().Write("MISW", "TimeUS,Typ,SS,Idx,Cmd,P1,P2,P3,P4,X,Y,Z,Fr,Res",
+                       "QBBHHffffiifBB",
+                       AP_HAL::micros64(), uint8_t(mission_type()), msg.sysid,
+                       cmd.seq, cmd.command, cmd.param1, cmd.param2, cmd.param3,
+                       cmd.param4, cmd.x, cmd.y, cmd.z, cmd.frame, uint8_t(result));
+#endif
+
     if (result != MAV_MISSION_ACCEPTED) {
         send_mission_ack(msg, result);
         receiving = false;

@@ -3,6 +3,14 @@
 #include "GCS_MAVLink_Copter.h"
 #include <AP_RPM/AP_RPM_config.h>
 #include <AP_EFI/AP_EFI_config.h>
+#include <AC_CustomControl/AC_CustomControl_config.h>
+
+// The INDI controller's MAVLink link to the mission-computer gateway:
+// FLAT_SETPOINT in, INDI_CONTROLLER_STATUS out.
+#define COPTER_INDI_LINK_ENABLED (AC_CUSTOMCONTROL_MULTI_ENABLED && AP_CUSTOMCONTROL_INDI_ENABLED)
+#if COPTER_INDI_LINK_ENABLED
+#include <AC_CustomControl/AC_INDI_FlatSetpoint.h>
+#endif
 
 MAV_TYPE GCS_Copter::frame_type() const
 {
@@ -325,6 +333,13 @@ bool GCS_MAVLINK_Copter::try_send_message(enum ap_message id)
     case MSG_WIND:
         CHECK_PAYLOAD_SIZE(WIND);
         send_wind();
+        break;
+
+    case MSG_INDI_CONTROLLER_STATUS:
+#if COPTER_INDI_LINK_ENABLED
+        CHECK_PAYLOAD_SIZE(INDI_CONTROLLER_STATUS);
+        send_indi_controller_status();
+#endif
         break;
 
     case MSG_ADSB_VEHICLE: {
@@ -1222,6 +1237,12 @@ void GCS_MAVLINK_Copter::handle_message(const mavlink_message_t &msg)
         break;
 #endif
 
+#if COPTER_INDI_LINK_ENABLED
+    case MAVLINK_MSG_ID_FLAT_SETPOINT:
+        handle_message_flat_setpoint(msg);
+        break;
+#endif
+
 #if TOY_MODE_ENABLED
     case MAVLINK_MSG_ID_NAMED_VALUE_INT:
         copter.g2.toy_mode.handle_message(msg);
@@ -1517,3 +1538,123 @@ uint8_t GCS_MAVLINK_Copter::send_available_mode(uint8_t index) const
 
     return mode_count;
 }
+
+#if COPTER_INDI_LINK_ENABLED
+// Differential-flatness setpoint for the INDI outer loop from the mission
+// computer. Only the configured GCS system (the mission-computer gateway) may
+// send it. Every received setpoint is logged before it is checked, including
+// rejected ones (FSPH.Src shows the sender), so the log records exactly what
+// arrived.
+void GCS_MAVLINK_Copter::handle_message_flat_setpoint(const mavlink_message_t &msg)
+{
+    mavlink_flat_setpoint_t packet;
+    mavlink_msg_flat_setpoint_decode(&msg, &packet);
+    const uint64_t now_us = AP_HAL::micros64();
+
+#if HAL_LOGGING_ENABLED
+    // @LoggerMessage: FSP
+    // @Description: Received FLAT_SETPOINT: position, velocity, acceleration
+    // @Field: TimeUS: Time since system startup (receipt)
+    // @Field: Seq: sender sequence number
+    // @Field: Ts: sender monotonic send time
+    // @Field: Px: position north
+    // @Field: Py: position east
+    // @Field: Pz: position down
+    // @Field: Vx: velocity north
+    // @Field: Vy: velocity east
+    // @Field: Vz: velocity down
+    // @Field: Ax: acceleration north
+    // @Field: Ay: acceleration east
+    // @Field: Az: acceleration down
+    AP::logger().Write("FSP", "TimeUS,Seq,Ts,Px,Py,Pz,Vx,Vy,Vz,Ax,Ay,Az",
+                       "s--mmmnnnooo", "F--000000000", "QIQfffffffff",
+                       now_us, packet.seq, packet.time_usec,
+                       packet.p[0], packet.p[1], packet.p[2],
+                       packet.v[0], packet.v[1], packet.v[2],
+                       packet.a[0], packet.a[1], packet.a[2]);
+    // @LoggerMessage: FSPH
+    // @Description: Received FLAT_SETPOINT: jerk, snap, yaw and source
+    // @Field: TimeUS: Time since system startup (receipt)
+    // @Field: Seq: sender sequence number
+    // @Field: Jx: jerk north
+    // @Field: Jy: jerk east
+    // @Field: Jz: jerk down
+    // @Field: Sx: snap north
+    // @Field: Sy: snap east
+    // @Field: Sz: snap down
+    // @Field: Yaw: yaw
+    // @Field: YawR: yaw rate
+    // @Field: YawA: yaw acceleration
+    // @Field: Src: source system id
+    AP::logger().Write("FSPH", "TimeUS,Seq,Jx,Jy,Jz,Sx,Sy,Sz,Yaw,YawR,YawA,Src",
+                       "QIfffffffffB",
+                       now_us, packet.seq,
+                       packet.j[0], packet.j[1], packet.j[2],
+                       packet.s[0], packet.s[1], packet.s[2],
+                       packet.yaw, packet.yaw_rate, packet.yaw_accel, msg.sysid);
+#endif
+
+    if (!gcs().sysid_is_gcs(msg.sysid) || packet.target_system != mavlink_system.sysid) {
+        return;
+    }
+    const float values[] = {
+        packet.p[0], packet.p[1], packet.p[2], packet.v[0], packet.v[1], packet.v[2],
+        packet.a[0], packet.a[1], packet.a[2], packet.j[0], packet.j[1], packet.j[2],
+        packet.s[0], packet.s[1], packet.s[2], packet.yaw, packet.yaw_rate, packet.yaw_accel,
+    };
+    for (const float v : values) {
+        if (!isfinite(v)) {
+            return;
+        }
+    }
+
+    AC_INDI_FlatSetpoint::Setpoint setpoint {};
+    setpoint.flat.p = Vector3f(packet.p[0], packet.p[1], packet.p[2]);
+    setpoint.flat.v = Vector3f(packet.v[0], packet.v[1], packet.v[2]);
+    setpoint.flat.a = Vector3f(packet.a[0], packet.a[1], packet.a[2]);
+    setpoint.flat.j = Vector3f(packet.j[0], packet.j[1], packet.j[2]);
+    setpoint.flat.s = Vector3f(packet.s[0], packet.s[1], packet.s[2]);
+    setpoint.flat.psi = packet.yaw;
+    setpoint.flat.dpsi = packet.yaw_rate;
+    setpoint.flat.ddpsi = packet.yaw_accel;
+    setpoint.seq = packet.seq;
+    setpoint.sender_time_us = packet.time_usec;
+    setpoint.receipt_us = now_us;
+    setpoint.source_sysid = msg.sysid;
+    AC_INDI_FlatSetpoint::get().update(setpoint);
+}
+
+void GCS_MAVLINK_Copter::send_indi_controller_status()
+{
+    const AC_INDI_FlatSetpoint &store = AC_INDI_FlatSetpoint::get();
+    uint8_t flags = 0;
+    if (copter.custom_control.is_active()) {
+        const AC_INDI_FlatSetpoint::ControllerState &state = store.controller_state();
+        flags |= INDI_CONTROLLER_STATUS_FLAGS_ENGAGED;
+        if (state.outer_loop_active) {
+            flags |= INDI_CONTROLLER_STATUS_FLAGS_OUTER_LOOP_ACTIVE;
+        }
+        if (state.rotor_mode) {
+            flags |= INDI_CONTROLLER_STATUS_FLAGS_ROTOR_MODE;
+        }
+        if (state.rpm_fallback) {
+            flags |= INDI_CONTROLLER_STATUS_FLAGS_RPM_FALLBACK;
+        }
+    }
+    const uint64_t now_us = AP_HAL::micros64();
+    const uint16_t age_ms = store.age_ms(now_us);
+    mavlink_msg_indi_controller_status_send(chan, AP_HAL::millis(), store.last_seq(), age_ms, flags);
+
+#if HAL_LOGGING_ENABLED
+    // @LoggerMessage: ICS
+    // @Description: INDI_CONTROLLER_STATUS as sent
+    // @Field: TimeUS: Time since system startup
+    // @Field: Ch: MAVLink channel
+    // @Field: Seq: last FLAT_SETPOINT sequence number received
+    // @Field: Age: age of that setpoint (65535 = none or older than 65 s)
+    // @Field: Flags: INDI_CONTROLLER_STATUS_FLAGS
+    AP::logger().Write("ICS", "TimeUS,Ch,Seq,Age,Flags", "QBIHB",
+                       now_us, uint8_t(chan), store.last_seq(), age_ms, flags);
+#endif
+}
+#endif  // COPTER_INDI_LINK_ENABLED

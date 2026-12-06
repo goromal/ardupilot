@@ -373,7 +373,7 @@ void Copter::allocate_motors(void)
         case AP_Motors::MOTOR_FRAME_DECA:
         case AP_Motors::MOTOR_FRAME_SCRIPTING_MATRIX:
         default:
-#if AP_CUSTOMCONTROL_ENABLED
+#if AC_CUSTOMCONTROL_MULTI_ENABLED
 #if AP_CUSTOMCONTROL_INDI_ENABLED
             // The INDI controller's rotor-space allocation needs a per-motor
             // output hook; the subclass is otherwise identical to the stock mixer.

@@ -44,6 +44,9 @@ public:
     // zero index controller type param, only use it to access _backend or _backend_var_info array
     uint8_t get_type() { return _controller_type > 0 ? (_controller_type - 1) : 0; };
 
+    // true while the custom controller is engaged and running
+    bool is_active() const { return _custom_controller_active && _backend != nullptr; }
+
     // true when CC_TYPE selects the INDI backend (read at boot to pick the mixer)
     bool is_indi_selected() const { return _controller_type == CustomControlType::CONT_INDI; }
 
