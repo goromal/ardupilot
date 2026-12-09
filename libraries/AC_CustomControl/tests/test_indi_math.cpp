@@ -10,6 +10,7 @@
 #include <AP_Motors/AP_MotorsMatrix.h>
 #include <AP_Motors/AP_MotorsMatrix_INDI.h>
 #include <AC_CustomControl/AC_INDI_Rotor.h>
+#include <AC_CustomControl/AC_INDI_FlatSetpoint.h>
 #include <AP_ESC_Telem/AP_ESC_Telem.h>
 
 const AP_HAL::HAL& hal = AP_HAL::get_HAL();
@@ -920,6 +921,39 @@ TEST(AP_MotorsMatrix_INDI, StaleDemandIgnored)
     for (uint8_t i = 0; i < 4; i++) {
         EXPECT_NEAR(mixer.get_thrust_rpyt_out(i), stock[i], 1e-6f);
     }
+}
+
+// ---- flat setpoint store -------------------------------------------------
+
+TEST(AC_INDI_FlatSetpoint, FreshUntilTimeoutInclusive)
+{
+    AC_INDI_FlatSetpoint store;
+    AC_INDI_FlatSetpoint::Setpoint out;
+    EXPECT_FALSE(store.have_setpoint());
+    EXPECT_FALSE(store.get_fresh(1000000, 200000, out));
+    EXPECT_EQ(store.age_ms(1000000), UINT16_MAX);
+
+    AC_INDI_FlatSetpoint::Setpoint sp {};
+    sp.flat.p = Vector3f(1, 2, -3);
+    sp.seq = 42;
+    sp.receipt_us = 1000000;
+    store.update(sp);
+    EXPECT_TRUE(store.get_fresh(1000000 + 200000, 200000, out));   // exactly at the limit
+    EXPECT_EQ(out.seq, 42U);
+    EXPECT_FLOAT_EQ(out.flat.p.z, -3.0f);
+    EXPECT_FALSE(store.get_fresh(1000000 + 200001, 200000, out));  // one microsecond past
+    EXPECT_FALSE(store.get_fresh(999999, 200000, out));            // clock before receipt
+    EXPECT_EQ(store.last_seq(), 42U);
+}
+
+TEST(AC_INDI_FlatSetpoint, AgeSaturates)
+{
+    AC_INDI_FlatSetpoint store;
+    AC_INDI_FlatSetpoint::Setpoint sp {};
+    sp.receipt_us = 5000000;
+    store.update(sp);
+    EXPECT_EQ(store.age_ms(5000000 + 37000), 37);
+    EXPECT_EQ(store.age_ms(5000000 + 70000000ULL), UINT16_MAX);
 }
 
 #endif  // AP_CUSTOMCONTROL_INDI_ENABLED

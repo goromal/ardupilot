@@ -8,10 +8,7 @@
 #include <AP_ESC_Telem/AP_ESC_Telem.h>
 #include <AP_InertialSensor/AP_InertialSensor.h>
 #include <AP_Motors/AP_MotorsMatrix_INDI.h>
-#include <AP_DDS/AP_DDS_config.h>
-#if AP_DDS_ENABLED
-#include <AP_DDS/AP_DDS_Client.h>
-#endif
+#include "AC_INDI_FlatSetpoint.h"
 #include <cmath>
 
 // table of user settable parameters
@@ -72,7 +69,7 @@ const AP_Param::GroupInfo AC_CustomControl_INDI::var_info[] = {
 
     // @Param: OUTER_EN
     // @DisplayName: INDI flatness outer-loop enable
-    // @Description: Enable the in-firmware INDI outer loop . 0 = stock guided position->attitude outer loop (angular-acceleration feedback inner loop as-is). 1 = run the flatness + linear-INDI outer loop off a fresh DDS FlatSetpoint (rt/ap/flat_setpoint), replacing the stock attitude target with (q_ref, w_ff, dw_ff). Falls back to stock when the setpoint is stale/absent.
+    // @Description: Enable the in-firmware INDI outer loop . 0 = stock guided position->attitude outer loop (angular-acceleration feedback inner loop as-is). 1 = run the flatness + linear-INDI outer loop off a fresh FLAT_SETPOINT received over MAVLink, replacing the stock attitude target with (q_ref, w_ff, dw_ff). Falls back to stock when the setpoint is stale/absent.
     // @Values: 0:Disabled,1:Enabled
     // @User: Advanced
     AP_GROUPINFO("OUTER_EN", 9, AC_CustomControl_INDI, _outer_en, 0),
@@ -110,8 +107,8 @@ const AP_Param::GroupInfo AC_CustomControl_INDI::var_info[] = {
     AP_GROUPINFO("B_ACC_FILT", 14, AC_CustomControl_INDI, _b_acc_filt, 8.0f),
 
     // @Param: B_DDS_TMO
-    // @DisplayName: INDI outer-loop DDS setpoint timeout
-    // @Description: Maximum age (ms) of the latest DDS FlatSetpoint before the outer loop treats it as stale and falls back to the stock guided target.
+    // @DisplayName: INDI outer-loop setpoint timeout
+    // @Description: Maximum age (ms) of the latest FLAT_SETPOINT (MAVLink) before the outer loop treats it as stale and falls back to the stock guided target. The name is kept for parameter compatibility.
     // @Range: 50 1000
     // @Units: ms
     // @User: Advanced
@@ -507,7 +504,7 @@ Vector3f AC_CustomControl_INDI::update(void)
 
     // Outer loop -> desired body rate via the  tilt-prioritized reference.
     // Default: the stock guided position->attitude outer loop (angular-acceleration feedback behaviour).
-    // flatness outer loop (CC3_OUTER_EN=1, fresh DDS FlatSetpoint): the in-firmware INDI
+    // flatness outer loop (CC3_OUTER_EN=1, fresh FLAT_SETPOINT): the in-firmware INDI
     // outer loop supplies (q_ref, w_ff, dw_ff) instead. dw_ff is passed to the
     // rate loop's angular-accel feedforward (5th step() arg).
     Quaternion attitude_body, attitude_target;
@@ -520,11 +517,11 @@ Vector3f AC_CustomControl_INDI::update(void)
     // Clear the flatness outer loop attitude override each loop; set only if the outer
     // loop runs below (consumed by Copter::update_flight_mode this same loop).
     _ovr_valid = false;
-#if AP_DDS_ENABLED
-    AP_DDS_Client *dds = AP_DDS_Client::get_singleton();
-    AP_DDS_Client::FlatRef ref;
-    if (_outer_en && dds != nullptr &&
-        dds->get_flat_setpoint(ref, (uint32_t)_b_dds_tmo.get() * 1000U)) {
+    AC_INDI_FlatSetpoint::Setpoint setpoint;
+    if (_outer_en &&
+        AC_INDI_FlatSetpoint::get().get_fresh(AP_HAL::micros64(),
+                                              (uint32_t)_b_dds_tmo.get() * 1000U, setpoint)) {
+        const AC_INDI_OuterLoop::FlatOutput &ref = setpoint.flat;
         // one-shot configure (params are valid only after EEPROM load).
         if (!_outer_configured) {
             _outer.configure(Vector3f(_b_kp_xy, _b_kp_xy, _b_kp_z),
@@ -559,7 +556,7 @@ Vector3f AC_CustomControl_INDI::update(void)
 
             // Inter-tick dw_z: finite-difference the closed-form w_z (rs.w.z)
             // against the previous tick. The oracle's analytic central diff
-            // needs the trajectory; successive dense DDS setpoints approximate
+            // needs the trajectory; successive dense setpoints approximate
             // it. First tick after (re)engage: dw_z = 0.
             if (_have_prev_wz) {
                 rs.dw.z = (rs.w.z - _prev_wz) / _dt;
@@ -607,7 +604,6 @@ Vector3f AC_CustomControl_INDI::update(void)
             _ovr_valid = true;
         }
     }
-#endif // AP_DDS_ENABLED
 
     if (!outer_active) {
         // Stock guided position->attitude outer loop (angular-acceleration feedback behaviour, unchanged):
@@ -737,6 +733,10 @@ Vector3f AC_CustomControl_INDI::update(void)
     }
     _rotor_active = rotor_mode;
 
+    // Reported to the mission computer in INDI_CONTROLLER_STATUS.
+    AC_INDI_FlatSetpoint::get().set_controller_state({
+        outer_active, rotor_mode, (_use_rpm || _rotor_en) && !rpm_healthy});
+
 #if HAL_LOGGING_ENABLED
     // Ownership/timing diagnostic: stock PID runs BEFORE this backend on the
     // same tick. P is that current PID output, L the previous custom command,
@@ -814,7 +814,7 @@ Vector3f AC_CustomControl_INDI::update(void)
 
     // flatness outer-loop health . Reference vs measured position,
     // the collective thrust command, and the fallback flag (1 = stock outer
-    // loop this tick; the DDS ref was disabled/stale/absent). Read back by
+    // loop this tick; the setpoint was disabled/stale/absent). Read back by
     // indi_harness read_outer_health().
     // @LoggerMessage: INDB
     // @Description: flatness outer loop INDI outer-loop health
